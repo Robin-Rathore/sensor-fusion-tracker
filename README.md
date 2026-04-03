@@ -1,75 +1,120 @@
 # Multi-Sensor Fusion Tracker
 
-A real-time multi-object tracking system that fuses noisy radar and camera detections to produce robust target tracks with classification.
+Real-time multi-object tracking system that fuses noisy radar and camera detections. Supports multiple filter backends (EKF, UKF, Particle Filter), handles non-Gaussian noise, sensor dropout, and runs under configurable compute budgets.
 
 ## What it does
 
-- Simulates radar (range/bearing) and camera (position + class label) sensors with realistic noise models, missed detections, and false alarms
-- Fuses both streams using an Extended Kalman Filter with proper covariance handling
-- Tracks multiple targets simultaneously using the Hungarian algorithm for data association
-- Classifies targets by accumulating evidence across sensor updates
-- Handles sensor dropout, latency mismatch, and conflicting measurements gracefully
-- Provides real-time visualization showing raw detections, fused tracks, uncertainty ellipses, and system health
+- Simulates radar (range/bearing) and camera (position + classification) with configurable noise models
+- Fuses both streams through swappable filter backends
+- Tracks multiple targets using Hungarian assignment for data association
+- Handles sensor dropout, latency mismatch, heavy clutter, non-Gaussian outliers, and crossing targets
+- Benchmarks filter performance across all scenarios with timing and accuracy metrics
 
 ## Architecture
 
 ```
-Radar Simulator ──┐
-                   ├──> Sensor Fusion ──> Multi-Object Tracker ──> Track Output
-Camera Simulator ──┘         │                    │
-   (with latency)      Gating &              Hungarian
-                      Covariance            Assignment
-                       Fusion
+                    ┌─────────────┐
+Radar Simulator ───>│             │
+  (polar + noise)   │   Sensor    │     ┌──────────────┐     ┌─────────────┐
+                    │   Fusion    │────>│ Multi-Object  │────>│ Track Output│
+Camera Simulator ──>│   Engine    │     │   Tracker     │     │ + Metrics   │
+  (latency buf)     │ (health/    │     │ (Hungarian +  │     └─────────────┘
+                    │  budget)    │     │  M/N logic)   │
+                    └─────────────┘     └──────┬───────┘
+                                               │
+                                    ┌──────────┴──────────┐
+                                    │   Filter Backend    │
+                                    │  EKF / UKF / PF /   │
+                                    │    Robust EKF       │
+                                    └─────────────────────┘
 ```
-
-**Sensor layer** (`simulator.py`): Generates ground truth targets with maneuvering dynamics. Radar produces range/bearing with Gaussian noise and converts to Cartesian with proper Jacobian-based covariance. Camera produces position + noisy classification with configurable latency.
-
-**Fusion layer** (`fusion.py`): Merges detections from both sensors into a unified measurement stream, monitors sensor health, tracks pipeline statistics.
-
-**Tracking layer** (`tracker.py` + `kalman.py`): Extended Kalman Filter with constant-velocity motion model. Track initiation requires N consecutive hits, track deletion after M consecutive misses. Data association uses Mahalanobis distance gating + Hungarian algorithm.
-
-**Metrics** (`metrics.py`): GOSPA-style evaluation comparing tracks to ground truth using optimal assignment.
 
 ## Quickstart
 
 ```bash
 pip install -r requirements.txt
 
-# live visualization
-python main.py --mode live
+# live visualization (any filter + scenario combo)
+python main.py --mode live --filter ekf --scenario normal
+python main.py --mode live --filter ukf --scenario crossing
+python main.py --mode live --filter robust_ekf --scenario non_gaussian
 
-# headless benchmark
-python main.py --mode headless
+# headless run with timing
+python main.py --mode headless --filter pf --scenario stress_test
 
-# sensor dropout scenario (radar goes offline t=20-35s)
-python main.py --mode dropout
+# headless with compute budget
+python main.py --mode headless --filter ekf --scenario heavy_clutter --budget 2.0
+
+# full benchmark: all filters x all scenarios
+python benchmark.py
+python benchmark.py --budget 5.0
 ```
+
+## Filter backends
+
+| Filter | How it works | Strengths | Weaknesses |
+|--------|-------------|-----------|------------|
+| **EKF** | Linearizes nonlinear transforms via Jacobian | Fast (~0.2ms/frame), well-understood | Breaks on highly nonlinear systems |
+| **UKF** | Passes sigma points through actual nonlinear function | Better accuracy for nonlinear problems | ~2x slower than EKF |
+| **Particle Filter** | Samples many hypotheses, reweights by likelihood | Handles arbitrary noise distributions | ~50x slower, struggles under compute budgets |
+| **Robust EKF** | EKF + Mahalanobis-based outlier detection | Resilient to non-Gaussian spikes | Slightly conservative on valid edge measurements |
+
+## Scenarios
+
+| Scenario | What it tests |
+|----------|--------------|
+| `normal` | Baseline — 5 targets, Gaussian noise, standard clutter |
+| `crossing` | Targets on collision courses — tests data association under ambiguity |
+| `heavy_clutter` | 10x false alarm rate — tests false track suppression |
+| `non_gaussian` | Heavy-tailed noise (5% chance of 8x outlier) — tests filter robustness |
+| `degraded` | Student-t noise + 50% detection probability — worst-case sensor quality |
+| `stress_test` | 8 crossing targets + heavy-tail noise + high clutter — everything at once |
+| `dropout` | Radar goes offline t=20-35s — tests graceful degradation and recovery |
 
 ## Design decisions
 
-**Why EKF over particle filter?** For this problem (nearly-linear dynamics, Gaussian-ish noise), EKF is the right tradeoff — fast, well-understood, and sufficient. A particle filter would add complexity without meaningful gain here.
+**Filter-agnostic tracker**: The tracker doesn't know or care which filter it's using. All filters expose the same interface (`predict`, `update`, `innovation`, `pos`, `vel`, `pos_cov`). This lets you swap filters without touching any tracking logic.
 
-**Why Hungarian over GNN/JPDA?** Global nearest neighbor via Hungarian is O(n^3) but gives clean, deterministic associations. JPDA handles ambiguity better in dense scenarios but the added complexity isn't justified for this target count.
+**Robust EKF over vanilla EKF for non-Gaussian noise**: Instead of implementing a full heavy-tailed likelihood model, the Robust EKF checks the Mahalanobis distance of each innovation. If a measurement looks suspiciously far from the prediction (likely an outlier), it inflates the measurement covariance proportionally — effectively telling the filter "don't trust this one as much." Simple, effective, and nearly zero overhead.
 
-**Radar covariance in Cartesian**: Radar natively measures in polar (range, bearing). Rather than running the EKF in polar, I transform measurements to Cartesian and propagate uncertainty through the Jacobian. This keeps the state model simple while preserving measurement geometry.
+**Why not just use the particle filter everywhere?** It's 50x slower. At 200 particles per track with 20 tracks, you're running 4000 state propagations per frame. Under a 5ms budget, the PF violates on every single frame in complex scenarios. The EKF runs at 0.2ms. For real-time embedded systems, that difference is everything.
 
-**Camera latency modeling**: Camera detections are buffered and delivered with a configurable delay to simulate real pipeline latency (detection model inference time). The tracker handles this naturally since each update is processed with the measurement's own covariance.
+**Radar covariance via Jacobian transform**: Radar measures (range, bearing) but we track in (x, y). The nonlinear polar-to-Cartesian conversion introduces range-dependent uncertainty geometry — a target at 400m has very different position uncertainty shape than one at 50m. The Jacobian captures this correctly.
 
-**Track management**: M/N logic (require M hits to confirm, drop after N misses) prevents false alarms from spawning persistent ghost tracks while being tolerant of intermittent detection gaps.
+**Camera latency as a buffer**: Real vision pipelines have inference latency. Rather than trying to compensate with timestamps and retroactive updates, the camera sensor buffers detections and delivers them delayed. The tracker handles this naturally since each measurement carries its own covariance.
 
-**Classification fusion**: Rather than hard assignment, classification confidence is accumulated as a weighted sum across updates. This handles sensor disagreements — if radar-only frames don't contribute class info, the track's classification naturally reflects camera-derived evidence.
+**Track management (M/N logic)**: Require M hits to confirm (prevents false alarms from becoming persistent ghost tracks), drop after N consecutive misses (tolerates intermittent gaps without losing real targets). These thresholds directly control the false-positive vs detection-rate tradeoff.
 
-## Edge cases handled
+**Classification by evidence accumulation**: Each camera detection contributes a weighted vote to the track's classification histogram. Over time, the correct class dominates even if individual frames are noisy. When sensors disagree, the accumulated evidence naturally resolves it.
 
-- **Sensor dropout**: If radar or camera goes offline, the tracker continues with degraded accuracy using the remaining sensor. Health monitoring flags the degradation.
-- **False alarms**: Gating (Mahalanobis distance threshold) rejects most clutter. Remaining false detections spawn tentative tracks that get pruned by the M/N logic before confirmation.
-- **Crossing targets**: Hungarian assignment resolves measurement-to-track ambiguity globally rather than greedily.
-- **Latency mismatch**: Camera detections arrive late but are fused correctly since each carries its own uncertainty estimate.
-- **Maneuvering targets**: Process noise in the motion model absorbs moderate maneuvers. The constant-velocity model is a known limitation for high-g turns.
+**Compute budget enforcement**: When over budget with too many detections, the engine prioritizes radar (always processed) and closest camera detections. This is a deliberate tradeoff — radar gives position accuracy, camera gives classification. Under pressure, maintaining tracks matters more than classifying them.
 
-## What I'd add with more time
+## Edge cases
 
-- IMM (Interacting Multiple Model) filter to handle both straight-line and turning motion
-- Track-to-track fusion for distributed sensor architectures
-- RFS-based tracker (PHD/CPHD) for unknown and varying target count
-- Proper benchmark against MOT metrics (MOTA, MOTP, IDF1)
+- **Sensor dropout**: Tracker continues with remaining sensor at degraded accuracy. Health monitor flags the state.
+- **Non-Gaussian outliers**: Robust EKF inflates measurement covariance for suspicious readings instead of blindly trusting them.
+- **Crossing targets**: Hungarian algorithm resolves measurement-to-track assignment globally, preventing greedy misassociations.
+- **Heavy clutter**: Mahalanobis gating rejects implausible associations. M/N track initiation prevents false alarm promotion.
+- **Latency mismatch**: Camera detections arrive late but each carries its own uncertainty estimate.
+- **Compute overruns**: Detection prioritization drops low-priority measurements to stay within budget.
+
+## Benchmark results (typical)
+
+```
+Scenario         Filter       Det.Rate  MeanErr  Avg ms/frame
+normal           ekf            75.1%     8.5m     0.24
+crossing         ukf            99.2%     6.5m     1.05
+non_gaussian     robust_ekf     75.0%     8.3m     0.31
+stress_test      pf             99.1%     6.5m    14.68
+stress_test      robust_ekf     99.1%     6.0m     1.24
+```
+
+Key takeaway: Robust EKF matches particle filter accuracy at 1/12th the compute cost. The PF's theoretical advantage with non-Gaussian noise doesn't materialize here because the outliers are sparse — inflating covariance on detection handles them just as well.
+
+## What I'd extend next
+
+- **IMM (Interacting Multiple Model)**: Run parallel motion models (constant velocity + coordinated turn) and blend them based on likelihood. Handles maneuvering targets without cranking up process noise.
+- **Track-to-track fusion**: Fuse tracks from distributed sensor nodes rather than raw detections. Required for multi-platform architectures.
+- **RFS-based tracker (PHD/CPHD)**: Model the target set as a random finite set. Handles unknown, time-varying target count without explicit track management.
+- **Proper MOT evaluation**: MOTA, MOTP, IDF1 metrics with standardized benchmarks.
+- **GPU particle filter**: Move particle propagation and reweighting to GPU for real-time PF at scale.

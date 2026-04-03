@@ -1,16 +1,20 @@
 import numpy as np
 from scipy.optimize import linear_sum_assignment
-from kalman import EKF
+from filters import EKF, FILTER_REGISTRY
 from config import GATE_THRESHOLD, TRACK_INIT_HITS, TRACK_DROP_MISSES, MAX_TRACKS
 
 
 class Track:
     _next_id = 1
 
-    def __init__(self, detection):
+    def __init__(self, detection, filter_type="ekf"):
         self.id = Track._next_id
         Track._next_id += 1
-        self.ekf = EKF(detection["pos"], detection["cov"])
+
+        filter_cls = FILTER_REGISTRY[filter_type]
+        self.filter = filter_cls(detection["pos"], detection["cov"])
+        self.filter_type = filter_type
+
         self.hits = 1
         self.misses = 0
         self.confirmed = False
@@ -24,11 +28,11 @@ class Track:
             self.classifications[cls] = self.classifications.get(cls, 0) + conf
 
     def predict(self, dt):
-        self.ekf.predict(dt)
+        self.filter.predict(dt)
         self.age += 1
 
     def update(self, detection):
-        self.ekf.update(detection["pos"], detection["cov"])
+        self.filter.update(detection["pos"], detection["cov"])
         self.hits += 1
         self.misses = 0
         self.last_source = detection["source"]
@@ -64,12 +68,18 @@ class Track:
 
     @property
     def state_vector(self):
-        return self.ekf.x.copy()
+        return self.filter.x.copy()
+
+    # backward compat aliases
+    @property
+    def ekf(self):
+        return self.filter
 
 
 class MultiTracker:
-    def __init__(self):
+    def __init__(self, filter_type="ekf"):
         self.tracks = []
+        self.filter_type = filter_type
 
     def step(self, detections, dt):
         for t in self.tracks:
@@ -85,7 +95,7 @@ class MultiTracker:
 
         for i, track in enumerate(self.tracks):
             for j, det in enumerate(detections):
-                d2, _ = track.ekf.innovation(det["pos"], det["cov"])
+                d2, _ = track.filter.innovation(det["pos"], det["cov"])
                 if d2 < GATE_THRESHOLD:
                     cost_matrix[i, j] = d2
 
@@ -106,7 +116,7 @@ class MultiTracker:
 
         for j, det in enumerate(detections):
             if j not in assigned_dets and len(self.tracks) < MAX_TRACKS:
-                self.tracks.append(Track(det))
+                self.tracks.append(Track(det, filter_type=self.filter_type))
 
         self._prune()
 
@@ -116,3 +126,7 @@ class MultiTracker:
     @property
     def confirmed_tracks(self):
         return [t for t in self.tracks if t.confirmed]
+
+    @staticmethod
+    def reset_track_ids():
+        Track._next_id = 1
